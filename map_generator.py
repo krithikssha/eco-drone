@@ -12,6 +12,8 @@ from folium.plugins import HeatMap
 from jinja2 import Template
 import pandas as pd
 from flask import Flask, jsonify, send_file
+from geo_converter import pixel_to_gps, is_duplicate_spot
+
 
 OUTPUT_DIR = "output"
 CSV_PATH = os.path.join(OUTPUT_DIR, "survey_report.csv")
@@ -129,6 +131,22 @@ def _get_next_spot_id(csv_path: str = CSV_PATH) -> int:
         return 1
 
 
+def _load_existing_coords(csv_path: str = CSV_PATH) -> list[dict]:
+    """Load existing hotspot lat/lon points from CSV for duplicate checking."""
+    if not os.path.isfile(csv_path):
+        return []
+    try:
+        df = pd.read_csv(csv_path)
+        if df.empty or "latitude" not in df.columns or "longitude" not in df.columns:
+            return []
+        return [
+            {"lat": float(row["latitude"]), "lon": float(row["longitude"])}
+            for _, row in df.iterrows()
+        ]
+    except Exception:
+        return []
+
+
 def log_detection(
     lat: float,
     lon: float,
@@ -166,6 +184,45 @@ def log_detection(
 
     _last_log_time = now
     return True
+
+
+def log_detection_from_drone(
+    telemetry: dict,
+    detection: dict,
+    threshold_m: float = 3.0,
+    throttle_sec: float = 0.0,
+) -> bool:
+    """
+    Convert AI pixel detection + drone telemetry into real-world GPS,
+    skip duplicates within `threshold_m` meters, and log unique hotspots to CSV.
+    """
+    trash_lat, trash_lon = pixel_to_gps(
+        drone_lat=telemetry["lat"],
+        drone_lon=telemetry["lon"],
+        altitude_m=telemetry["altitude_m"],
+        yaw_deg=telemetry["yaw_deg"],
+        pixel_x=detection["pixel_x"],
+        pixel_y=detection["pixel_y"],
+        frame_w=telemetry.get("frame_w", 1920),
+        frame_h=telemetry.get("frame_h", 1080),
+    )
+
+    existing_spots = _load_existing_coords(CSV_PATH)
+    if is_duplicate_spot(trash_lat, trash_lon, existing_spots, threshold_m=threshold_m):
+        print(f"Skipped duplicate waste detection near ({trash_lat}, {trash_lon})")
+        return False
+
+    saved = log_detection(
+        lat=trash_lat,
+        lon=trash_lon,
+        coverage_pct=detection.get("coverage_pct", 0.0),
+        image_path=detection.get("image_path", ""),
+        timestamp=telemetry.get("timestamp"),
+        throttle_sec=throttle_sec,
+    )
+    if saved:
+        print(f"Logged new waste hotspot at ({trash_lat}, {trash_lon})")
+    return saved
 
 
 def remove_spot(spot_id: int, csv_path: str = CSV_PATH, map_path: str = MAP_PATH) -> bool:
@@ -230,6 +287,7 @@ def generate_map(csv_path: str = CSV_PATH, map_path: str = MAP_PATH) -> str | No
     heat_ids = []
     pin_layers = {}
     spot_meta = {}
+
     peak_idx = int(df["coverage_pct"].idxmax())
 
     for idx, row in df.iterrows():
@@ -237,6 +295,7 @@ def generate_map(csv_path: str = CSV_PATH, map_path: str = MAP_PATH) -> str | No
         lat = float(row["latitude"])
         lon = float(row["longitude"])
         cov = float(row["coverage_pct"])
+
         coords.append([lat, lon])
         heat_data.append([lat, lon, cov])
         heat_ids.append(spot_id)
@@ -253,24 +312,24 @@ def generate_map(csv_path: str = CSV_PATH, map_path: str = MAP_PATH) -> str | No
         gmaps_url = f"https://www.google.com/maps?q={lat},{lon}"
         img_html = _encode_image_base64(str(row.get("image_path", "")).strip())
         worst_badge = (
-            "<span style='background:#dc2626;color:#fff;padding:2px 6px;"
-            "border-radius:4px;font-size:11px;margin-left:4px;'>PEAK</span>"
+            " <span style='background:#dc2626;color:#fff;padding:2px 6px;"
+            "border-radius:4px;font-size:11px;'>PEAK</span>"
             if idx == peak_idx
             else ""
         )
 
         popup_html = (
-            f"<div style='font-family: sans-serif; font-size: 13px; line-height: 1.45;'>"
-            f"<b>Spot #{spot_id} &mdash; {severity}</b>{worst_badge}<br>"
-            f"<b>Waste Coverage:</b> {cov}%<br>"
-            f"<b>Timestamp:</b> {row['date']} {row['time']}<br>"
-            f"<b>GPS:</b> {lat}, {lon}<br>"
-            f"<a href='{gmaps_url}' target='_blank' style='color:#2563eb;font-weight:600;'>"
-            f"Navigate in Google Maps &rarr;</a><br>"
+            f"<div style='font-family:sans-serif;font-size:13px;'>"
+            f"<b>Spot #{spot_id} — {severity}</b>{worst_badge}<br>"
+            f"Waste Coverage: <b>{cov}%</b><br>"
+            f"Timestamp: {row['date']} {row['time']}<br>"
+            f"GPS: {lat}, {lon}<br>"
+            f"<a href='{gmaps_url}' target='_blank'>"
+            f"Navigate in Google Maps →</a><br>"
             f"<button onclick='markCleaned({spot_id})' "
             f"style='margin-top:8px;padding:6px 10px;background:#16a34a;color:#fff;"
             f"border:none;border-radius:6px;font-weight:600;cursor:pointer;'>"
-            f"&#10004; Mark as Cleaned</button>"
+            f"✔ Mark as Cleaned</button>"
             f"{img_html}</div>"
         )
 
@@ -342,25 +401,23 @@ def generate_map(csv_path: str = CSV_PATH, map_path: str = MAP_PATH) -> str | No
     high_count = int((df["coverage_pct"] >= 15.0).sum())
 
     summary_html = f"""
-    <div style="position: fixed; bottom: 30px; left: 30px; z-index: 9999;
-                background: #ffffff; padding: 10px 14px; border-radius: 8px;
-                box-shadow: 0 2px 8px rgba(0,0,0,0.3);
-                font-family: sans-serif; font-size: 13px; line-height: 1.5;">
-        <div style="font-weight: 700; margin-bottom: 4px;">Eco-Drone Survey Summary</div>
+    <div style="position:fixed; top:10px; left:60px; z-index:9999; background:#fff;
+                padding:10px 14px; border-radius:8px; font-family:sans-serif;
+                font-size:13px; box-shadow:0 2px 8px rgba(0,0,0,0.3);">
+        <div style="font-weight:700; font-size:15px;">Eco-Drone Survey Summary</div>
         <div id="summary-count"><b>Active Hotspots:</b> {total_spots} ({high_count} High)</div>
         <div id="summary-cov"><b>Avg Coverage:</b> {avg_cov}% | <b>Peak:</b> {max_cov}%</div>
     </div>
     """
 
     legend_html = """
-    <div style="position: fixed; bottom: 30px; right: 30px; z-index: 9999;
-                background: #ffffff; padding: 10px 14px; border-radius: 8px;
-                box-shadow: 0 2px 8px rgba(0,0,0,0.3);
-                font-family: sans-serif; font-size: 13px; line-height: 1.5;">
-        <div style="font-weight: 700; margin-bottom: 4px;">Severity Legend</div>
-        <div><span style="color:#dc2626;">&#9679;</span> High (&ge; 15%)</div>
-        <div><span style="color:#f97316;">&#9679;</span> Moderate (5% &ndash; 15%)</div>
-        <div><span style="color:#16a34a;">&#9679;</span> Low (&lt; 5%)</div>
+    <div style="position:fixed; bottom:30px; left:10px; z-index:9999; background:#fff;
+                padding:10px 14px; border-radius:8px; font-family:sans-serif;
+                font-size:13px; box-shadow:0 2px 8px rgba(0,0,0,0.3);">
+        <b>Severity Legend</b><br>
+        <span style="color:#dc2626;">●</span> High (≥ 15%)<br>
+        <span style="color:#f97316;">●</span> Moderate (5% – 15%)<br>
+        <span style="color:#16a34a;">●</span> Low (&lt; 5%)
     </div>
     """
 
@@ -403,7 +460,7 @@ def clean_spot(spot_id):
 
 
 def create_sample_data():
-    """Delete the old CSV and add 5 sample spots (testing only)."""
+    """Delete the old CSV and add 5 sample spots + 1 simulated drone pixel detection (testing only)."""
     if os.path.isfile(CSV_PATH):
         os.remove(CSV_PATH)
 
@@ -416,6 +473,13 @@ def create_sample_data():
     ]
     for lat, lon, cov in sample_points:
         log_detection(lat, lon, cov, throttle_sec=0)
+
+    # Test pixel-to-GPS + duplicate filtering
+    telemetry = {"lat": 13.08390, "lon": 80.27220, "altitude_m": 30.0, "yaw_deg": 45.0}
+    detection = {"pixel_x": 1400, "pixel_y": 300, "coverage_pct": 19.5}
+    log_detection_from_drone(telemetry, detection)
+    log_detection_from_drone(telemetry, detection)  # Should print "Skipped duplicate..."
+
     generate_map()
 
 
