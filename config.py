@@ -65,6 +65,9 @@ DEFAULT_ALTITUDE_METERS = 30.0
 DEFAULT_LATITUDE = 12.9716
 DEFAULT_LONGITUDE = 77.5946
 
+# Direction the drone faces, in degrees (0 = north). Simulated for now.
+DEFAULT_YAW_DEG = 0.0
+
 # ---------------------------------------------------------------------------
 # 5. MAP SETTINGS (used by map_generator.py)
 # ---------------------------------------------------------------------------

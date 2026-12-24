@@ -13,11 +13,11 @@ from jinja2 import Template
 import pandas as pd
 from flask import Flask, jsonify, send_file
 from geo_converter import pixel_to_gps, is_duplicate_spot
+from config import OUTPUT_DIR, MAP_OUTPUT_FILE, MAP_ZOOM_START
 
 
-OUTPUT_DIR = "output"
-CSV_PATH = os.path.join(OUTPUT_DIR, "survey_report.csv")
-MAP_PATH = os.path.join(OUTPUT_DIR, "waste_hotspots_map.html")
+CSV_PATH = OUTPUT_DIR / "survey_report.csv"
+MAP_PATH = MAP_OUTPUT_FILE
 
 _last_log_time = 0.0
 
@@ -275,7 +275,7 @@ def generate_map(csv_path: str = CSV_PATH, map_path: str = MAP_PATH) -> str | No
 
     waste_map = folium.Map(
         location=[center_lat, center_lon],
-        zoom_start=17,
+        zoom_start=MAP_ZOOM_START,
         tiles="OpenStreetMap",
     )
 

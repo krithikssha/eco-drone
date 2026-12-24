@@ -43,6 +43,7 @@ class DetectorConfig:
     model_path: Path = Path("models/best.pt")
     output_dir: Path = Path("output/detected_hotspots")
     confidence: float = 0.35
+    iou_threshold: float = 0.45
     min_coverage_percent: float = 10.0
     imgsz: int = 640
     cooldown_seconds: float = 5.0   # minimum gap before re-reporting the same area
@@ -273,8 +274,9 @@ class WasteDetector:
     def _find_boxes(self, frame) -> list[tuple[tuple, float, float]]:
         cfg = self.config
         extra = {"device": cfg.device} if cfg.device else {}
-        result = self.model.predict(frame, conf=cfg.confidence, imgsz=cfg.imgsz,
-                                    classes=[self.class_id], verbose=False, **extra)[0]
+        result = self.model.predict(frame, conf=cfg.confidence, iou=cfg.iou_threshold,
+                                    imgsz=cfg.imgsz, classes=[self.class_id],
+                                    verbose=False, **extra)[0]
         height, width = frame.shape[:2]
         found = []
         for xyxy, conf in zip(result.boxes.xyxy.tolist(), result.boxes.conf.tolist()):
@@ -326,7 +328,11 @@ class WasteDetector:
             "confidence": round(conf, 4),
             "coverage_percent": round(cover, 2),
             "snapshot_path": snapshot,
-        } for _, conf, cover in due]
+            "pixel_x": (x1 + x2) / 2,   # centre of the box
+            "pixel_y": (y1 + y2) / 2,
+            "frame_w": frame.shape[1],
+            "frame_h": frame.shape[0],
+        } for (x1, y1, x2, y2), conf, cover in due]
 
     def _save_snapshot(self, frame, stamp: datetime, mode: str) -> str:
         prefix = "sim" if mode == "simulation" else "live"

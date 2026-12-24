@@ -1,89 +1,115 @@
 """
-main.py - Entry point of the Eco-Drone application.
+main.py - Connects the four Eco-Drone modules.
 
-Run it from the project root with:
-    python main.py
+video -> detector.py -> telemetry.py + map_generator.py (CSV) -> HTML map
 
-It connects the modules together. Right now it connects config.py and
-telemetry.py. The detector (detector.py) and map (map_generator.py)
-will be plugged in later, once those files exist.
+Run:  python main.py --source data/input/survey.mp4
 """
+
+import argparse
+import logging
+import sys
+from datetime import datetime
+from pathlib import Path
 
 from config import (
     BASE_DIR,
-    INPUT_DIR,
-    IMAGE_EXTENSIONS,
-    VIDEO_EXTENSIONS,
+    OUTPUT_DIR,
     MODEL_PATH,
-    TELEMETRY_LOG_FILE,
+    CONFIDENCE_THRESHOLD,
+    IOU_THRESHOLD,
+    IMAGE_SIZE,
+    DEFAULT_ALTITUDE_METERS,
+    DEFAULT_LATITUDE,
+    DEFAULT_LONGITUDE,
+    DEFAULT_YAW_DEG,
     ensure_directories,
 )
 from telemetry import create_telemetry_record, save_telemetry
+from detector import DetectorConfig, DetectorError, WasteDetector
+from map_generator import generate_map, log_detection_from_drone
 
 
-def find_input_files():
-    """Return a sorted list of supported image/video files in INPUT_DIR."""
-    if not INPUT_DIR.exists():
-        return []
-
-    # Two tuples joined with + make one tuple of all allowed extensions.
-    supported = IMAGE_EXTENSIONS + VIDEO_EXTENSIONS
-
-    # .iterdir() lists everything in the folder.
-    # .is_file() skips sub-folders.
-    # .suffix is the extension (".JPG"); .lower() makes the check case-insensitive.
-    return sorted(
-        path
-        for path in INPUT_DIR.iterdir()
-        if path.is_file() and path.suffix.lower() in supported
-    )
+def get_location():
+    """Simulated drone GPS. Replace this when a real drone is connected."""
+    return DEFAULT_LATITUDE, DEFAULT_LONGITUDE
 
 
-def detector_is_ready():
-    """True only if detector.py AND the trained model both exist.
+def handle_detection(record):
+    """Called by the detector for every new waste detection."""
+    # The detector gives a path relative to the project folder.
+    image_path = BASE_DIR / record["snapshot_path"]
+    latitude = record["latitude"]
+    longitude = record["longitude"]
 
-    We only check that the files are there; we do not import or run them.
-    """
-    return (BASE_DIR / "detector.py").exists() and MODEL_PATH.exists()
+    if latitude is None or longitude is None:
+        logging.warning("No GPS for this detection, so it is not mapped.")
+        return
+
+    # 1. Save where the DRONE was.
+    save_telemetry(create_telemetry_record(
+        image_name=image_path.name,
+        latitude=latitude,
+        longitude=longitude,
+        altitude=DEFAULT_ALTITUDE_METERS,
+    ))
+
+    # 2. Work out where the WASTE is and save it for the map.
+    drone = {
+        "lat": latitude,
+        "lon": longitude,
+        "altitude_m": DEFAULT_ALTITUDE_METERS,
+        "yaw_deg": DEFAULT_YAW_DEG,
+        "frame_w": record["frame_w"],
+        "frame_h": record["frame_h"],
+        "timestamp": datetime.fromisoformat(record["timestamp"]),
+    }
+    waste = {
+        "pixel_x": record["pixel_x"],
+        "pixel_y": record["pixel_y"],
+        "coverage_pct": record["coverage_percent"],  # names differ between modules
+        "image_path": str(image_path),
+    }
+    log_detection_from_drone(drone, waste)
 
 
 def main():
-    print("=== Eco-Drone: waste detection and monitoring ===")
+    parser = argparse.ArgumentParser(description="Eco-Drone waste survey")
+    parser.add_argument("--source", required=True, help="video file, rtsp:// or udp:// URL")
+    parser.add_argument("--no-show", action="store_true", help="hide the preview window")
+    args = parser.parse_args()
 
-    # Step 1: make sure all project folders exist.
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
     ensure_directories()
 
-    # Step 2: find the drone images/videos to process.
-    files = find_input_files()
-    if not files:
-        print(f"No supported files found in: {INPUT_DIR}")
-        print(f"Supported types: {IMAGE_EXTENSIONS + VIDEO_EXTENSIONS}")
-        return  # nothing to do, so stop here
+    try:
+        detector = WasteDetector(DetectorConfig(
+            model_path=MODEL_PATH,
+            output_dir=OUTPUT_DIR / "detected_hotspots",
+            confidence=CONFIDENCE_THRESHOLD,
+            iou_threshold=IOU_THRESHOLD,
+            imgsz=IMAGE_SIZE,
+            show=not args.no_show,
+        ))
+        detector.run(
+            args.source,
+            mode="simulation",  # GPS is simulated until a drone is connected
+            location_provider=get_location,
+            on_detection=handle_detection,
+        )
+    except DetectorError as error:
+        logging.error("%s", error)
+        return 2
+    except KeyboardInterrupt:
+        logging.info("Stopped by user")
 
-    print(f"Found {len(files)} file(s) to process.")
-
-    # Step 3: report whether the detector side is ready.
-    if detector_is_ready():
-        print("detector.py and best.pt found (not connected to main.py yet).")
+    if generate_map() is None:
+        print("No waste spots to put on the map.")
     else:
-        print("detector.py or models/best.pt not found yet - skipping detection.")
-
-    # Step 4: save one telemetry record for each file.
-    for file_path in files:
-        kind = "image" if file_path.suffix.lower() in IMAGE_EXTENSIONS else "video"
-
-        record = create_telemetry_record(image_name=file_path.name)
-        save_telemetry(record)
-        print(f"  [{kind}] {file_path.name} -> telemetry saved")
-
-        # FUTURE: once detector.py exists and Nithish confirms the function
-        # name, the detection call for this file goes here.
-
-    # Step 5: summary.
-    print(f"Done. Telemetry log: {TELEMETRY_LOG_FILE}")
+        print("To use 'Mark as Cleaned', run: python map_generator.py")
+        print("Then open http://localhost:5001")
+    return 0
 
 
-# Run main() only when this file is executed directly (python main.py),
-# not when it is imported by another file.
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
